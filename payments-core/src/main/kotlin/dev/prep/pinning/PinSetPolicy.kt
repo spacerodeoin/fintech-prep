@@ -36,25 +36,36 @@ object PinSetPolicy {
 
         val violations = mutableListOf<PinViolation>()
 
-        // Something must actually be serving the pinned key.
+        // Validity is a precondition for every custody/rotation question below: an expired
+        // key cannot serve traffic and cannot be a backup, so those checks reason over LIVE
+        // pins only. Reason over all pins and a key that died eight months ago still counts
+        // as your second key, your offline backup, and one end of your rotation window —
+        // three "healthy" verdicts about a set with exactly one usable pin.
+        val livePins = pins.filter { it.notAfterMs > nowMs }
+
+        // Something must actually be serving the pinned key (structural: is a primary even
+        // declared). Its liveness is reported separately by ExpiredPin.
         if (pins.none { it.role == PinRole.PRIMARY }) {
             violations += PinViolation.NoPrimaryPin
         }
 
-        // Fewer than two DISTINCT keys means no recovery path when the one key must change.
-        val distinctSpkis = pins.map { it.spki }.distinct()
-        if (distinctSpkis.size < MIN_DISTINCT_PINS) {
+        // Fewer than two DISTINCT *live* keys means no recovery path when the one usable
+        // key must change.
+        val distinctLiveSpkis = livePins.map { it.spki }.distinct()
+        if (distinctLiveSpkis.size < MIN_DISTINCT_PINS) {
             violations += PinViolation.NoBackupPin
         }
 
-        // The same key listed twice is redundancy on paper, one key in reality.
+        // The same key listed twice is redundancy on paper, one key in reality. A
+        // duplicate is a duplicate regardless of expiry, so this reads all pins.
         pins.groupBy { it.spki }
             .filter { (_, group) -> group.size > 1 }
             .forEach { (spki, _) -> violations += PinViolation.DuplicateSpki(spki) }
 
-        // At least one BACKUP must be held offline. A PRIMARY is serving by definition, so
-        // an "offline primary" is a bookkeeping error and must not satisfy the rule.
-        if (pins.none { it.role == PinRole.BACKUP && it.keyHeldOffline }) {
+        // At least one LIVE BACKUP must be held offline. An expired offline backup cannot
+        // be deployed, so it is not a backup. A PRIMARY is serving by definition, so an
+        // "offline primary" is a bookkeeping error and must not satisfy the rule either.
+        if (livePins.none { it.role == PinRole.BACKUP && it.keyHeldOffline }) {
             violations += PinViolation.NoOfflineBackupKey
         }
 
@@ -69,10 +80,18 @@ object PinSetPolicy {
             }
         }
 
-        // Staggered expiry is the whole reason for holding more than one key. Only
-        // meaningful once there are two distinct keys to stagger.
-        if (distinctSpkis.size >= MIN_DISTINCT_PINS) {
-            val spreadMs = pins.maxOf { it.notAfterMs } - pins.minOf { it.notAfterMs }
+        // Every live pin being a leaf means the set survives only as long as the leaf key
+        // survives renewal — which ACME clients do not guarantee and a CDN will not promise.
+        // Checked over live pins because an expired intermediate protects nothing.
+        if (livePins.isNotEmpty() && livePins.none { it.tier != PinTier.LEAF }) {
+            violations += PinViolation.NoNonLeafPin
+        }
+
+        // Staggered expiry is the whole reason for holding more than one key — measured
+        // across LIVE pins, so a long-dead pin cannot manufacture a comfortable-looking
+        // window out of nothing. Only meaningful with two distinct live keys to stagger.
+        if (distinctLiveSpkis.size >= MIN_DISTINCT_PINS) {
+            val spreadMs = livePins.maxOf { it.notAfterMs } - livePins.minOf { it.notAfterMs }
             if (spreadMs < MIN_ROTATION_WINDOW_MS) {
                 violations += PinViolation.NoRotationWindow(spreadMs)
             }

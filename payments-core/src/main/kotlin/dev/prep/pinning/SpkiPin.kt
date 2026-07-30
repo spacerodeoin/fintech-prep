@@ -27,8 +27,13 @@ object SpkiPin {
 
     fun of(publicKey: PublicKey): Spki {
         // getEncoded() on an X.509 key is already the DER SubjectPublicKeyInfo — hash
-        // exactly those bytes, not the certificate and not the raw curve point.
-        val digest = MessageDigest.getInstance("SHA-256").digest(publicKey.encoded)
+        // exactly those bytes, not the certificate and not the raw curve point. It is
+        // documented to return null for keys that do not support encoding (hardware-backed
+        // / PKCS#11); Kotlin types that as ByteArray! so the compiler cannot catch it. Fail
+        // loudly rather than NPE deep in a handshake.
+        val encoded = publicKey.encoded
+            ?: throw IllegalArgumentException("public key does not support encoding; cannot pin it")
+        val digest = MessageDigest.getInstance("SHA-256").digest(encoded)
         return Spki(PREFIX + Base64.getEncoder().encodeToString(digest))
     }
 }

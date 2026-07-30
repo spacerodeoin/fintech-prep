@@ -16,7 +16,8 @@ package dev.prep.pinning
  * Skip step 2 and you brick everyone who has not updated — including, critically, their
  * ability to receive the update prompt, since that call is pinned too.
  *
- * Fail closed: an unknown fleet is not a safe fleet.
+ * Fail closed: an unknown fleet is not a safe fleet, and a *partially* known fleet is not
+ * a known fleet.
  */
 object RotationPlanner {
 
@@ -30,30 +31,84 @@ object RotationPlanner {
      */
     const val MAX_TOLERATED_BRICK_SHARE = 0.001
 
+    /**
+     * Minimum share of installs the fleet must account for before its denominator is worth
+     * looking at. An analytics query returning the top few versions covering 60% of
+     * installs hides the long tail — precisely where the un-updated, about-to-be-bricked
+     * versions live.
+     *
+     * This gate alone is NOT sufficient, and treating it as if it were is the subtle form
+     * of the same mistake: at 0.99 coverage the unmeasured remainder can be 1%, which is
+     * ten times [MAX_TOLERATED_BRICK_SHARE]. A threshold that admits a blind spot larger
+     * than the entire tolerance has not made anything safe. So the remainder is folded
+     * into [RotationRisk.worstCaseShare] rather than discarded, and this constant only
+     * decides when the data is too poor to produce a useful answer at all.
+     */
+    const val MIN_FLEET_COVERAGE = 0.99
+
+    /** Slack for floating-point accumulation across many version shares. */
+    const val EPSILON = 1e-9
+
     fun plan(targetSpki: Spki, fleet: Fleet): RotationDecision {
         // Fail closed: no adoption data is not the same as no risk.
         if (fleet.versions.isEmpty()) {
-            return RotationDecision.Unsafe(brickedVersions = emptyList(), brickedShare = 0.0)
+            return RotationDecision.Unsafe(
+                risk = RotationRisk(emptyList(), measuredBrickedShare = 0.0, unmeasuredShare = 1.0),
+                reason = "empty fleet: no adoption data; refusing to guess",
+            )
+        }
+
+        val coverage = fleet.versions.sumOf { it.installShare }
+
+        // Over 100% means version rows overlap or are double counted. The arithmetic errs
+        // safe — an inflated denominator overstates the bricked share — but the pipeline
+        // feeding this is broken, and a number derived from fiction is not evidence.
+        if (coverage > 1.0 + EPSILON) {
+            return RotationDecision.Unsafe(
+                risk = RotationRisk(emptyList(), measuredBrickedShare = 0.0, unmeasuredShare = 0.0),
+                reason = "fleet shares sum to $coverage; version rows overlap or are double counted",
+            )
+        }
+
+        if (coverage < MIN_FLEET_COVERAGE) {
+            return RotationDecision.Unsafe(
+                risk = RotationRisk(
+                    emptyList(),
+                    measuredBrickedShare = 0.0,
+                    unmeasuredShare = 1.0 - coverage,
+                ),
+                reason = "fleet covers only $coverage of installs; denominator incomplete, refusing to guess",
+            )
         }
 
         // A version is bricked unless it ALREADY pins the incoming key. The question is
         // whether the target is trusted, not whether the current key still is — a release
         // that already dropped the old pin is fine.
         val bricked = fleet.versions.filter { targetSpki !in it.pinnedSpkis }
-        val brickedShare = bricked.sumOf { it.installShare }
 
-        return if (brickedShare <= MAX_TOLERATED_BRICK_SHARE) {
+        val risk = RotationRisk(
+            brickedVersions = bricked,
+            measuredBrickedShare = bricked.sumOf { it.installShare },
+            // Whatever the data failed to account for is assumed hostile: un-updated
+            // installs are exactly what an incomplete analytics query drops.
+            unmeasuredShare = (1.0 - coverage).let { if (it < EPSILON) 0.0 else it },
+        )
+
+        return if (risk.worstCaseShare <= MAX_TOLERATED_BRICK_SHARE + EPSILON) {
             RotationDecision.Safe(
-                reason = if (bricked.isEmpty()) {
+                risk = risk,
+                reason = if (risk.worstCaseShare == 0.0) {
                     "every live version already pins the target key"
                 } else {
-                    "bricked share $brickedShare within tolerance $MAX_TOLERATED_BRICK_SHARE"
+                    "worst case ${risk.worstCaseShare} within tolerance $MAX_TOLERATED_BRICK_SHARE"
                 },
-                brickedVersions = bricked,
-                brickedShare = brickedShare,
             )
         } else {
-            RotationDecision.Unsafe(brickedVersions = bricked, brickedShare = brickedShare)
+            RotationDecision.Unsafe(
+                risk = risk,
+                reason = "worst case ${risk.worstCaseShare} (measured ${risk.measuredBrickedShare} " +
+                    "+ unmeasured ${risk.unmeasuredShare}) exceeds tolerance $MAX_TOLERATED_BRICK_SHARE",
+            )
         }
     }
 }

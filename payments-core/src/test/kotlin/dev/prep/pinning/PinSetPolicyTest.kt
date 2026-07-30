@@ -24,6 +24,7 @@ class PinSetPolicyTest {
         role: PinRole = PinRole.PRIMARY,
         keyHeldOffline: Boolean = false,
         expiresInDays: Long = 365,
+        tier: PinTier = PinTier.LEAF,
         label: String = "pin-${spki.value.take(12)}",
     ) = Pin(
         spki = spki,
@@ -31,6 +32,7 @@ class PinSetPolicyTest {
         role = role,
         keyHeldOffline = keyHeldOffline,
         notAfterMs = now + expiresInDays * day,
+        tier = tier,
     )
 
     private fun validate(vararg pins: Pin) =
@@ -38,8 +40,14 @@ class PinSetPolicyTest {
 
     /** A pin set with nothing wrong with it, used as the baseline for each test. */
     private fun healthy() = arrayOf(
-        pin(primarySpki, PinRole.PRIMARY, expiresInDays = 365),
-        pin(backupSpki, PinRole.BACKUP, keyHeldOffline = true, expiresInDays = 730),
+        pin(primarySpki, PinRole.PRIMARY, expiresInDays = 365, tier = PinTier.LEAF),
+        pin(
+            backupSpki,
+            PinRole.BACKUP,
+            keyHeldOffline = true,
+            expiresInDays = 730,
+            tier = PinTier.INTERMEDIATE,
+        ),
     )
 
     @Test
@@ -220,6 +228,104 @@ class PinSetPolicyTest {
             assertTrue(violations.any { it is PinViolation.NoBackupPin })
             assertTrue(violations.any { it is PinViolation.ExpiredPin })
             assertTrue(violations.any { it is PinViolation.NoOfflineBackupKey })
+        }
+    }
+
+    // ------------------------------------------------ regressions from the review
+
+    @Nested
+    inner class RegressionsFromReview {
+
+        @Test
+        fun `an expired pin does not count as the backup`() {
+            // One live key and one long-dead key is not two keys. Reasoning over all pins
+            // reports a healthy backup for a set with no recovery path at all.
+            val violations = validate(
+                pin(primarySpki, PinRole.PRIMARY, expiresInDays = 365, tier = PinTier.INTERMEDIATE),
+                pin(backupSpki, PinRole.BACKUP, keyHeldOffline = true, expiresInDays = -240),
+            )
+            assertTrue(violations.any { it is PinViolation.NoBackupPin }, "got $violations")
+        }
+
+        @Test
+        fun `an expired offline backup does not satisfy key custody`() {
+            // It cannot be deployed. It is not a backup.
+            val violations = validate(
+                pin(primarySpki, PinRole.PRIMARY, expiresInDays = 365, tier = PinTier.INTERMEDIATE),
+                pin(backupSpki, PinRole.BACKUP, keyHeldOffline = true, expiresInDays = -1),
+            )
+            assertTrue(violations.any { it is PinViolation.NoOfflineBackupKey }, "got $violations")
+        }
+
+        @Test
+        fun `a dead pin cannot manufacture a rotation window`() {
+            // Two live pins expiring five days apart, plus a corpse from two years ago.
+            // Spanning all three hides the fact that there is no real stagger.
+            val violations = validate(
+                pin(primarySpki, PinRole.PRIMARY, expiresInDays = 365, tier = PinTier.INTERMEDIATE),
+                pin(backupSpki, PinRole.BACKUP, keyHeldOffline = true, expiresInDays = 370),
+                pin(thirdSpki, PinRole.BACKUP, keyHeldOffline = true, expiresInDays = -730),
+            )
+            val window = assertIs<PinViolation.NoRotationWindow>(
+                violations.first { it is PinViolation.NoRotationWindow },
+                "got $violations",
+            )
+            assertEquals(5 * day, window.spreadMs, "the spread must span live pins only")
+        }
+
+        @Test
+        fun `a set of nothing but leaf pins is flagged`() {
+            // The most common pinning outage: ACME clients generate a fresh key at each
+            // renewal by default, and no CDN will commit to a key schedule. Every renewal
+            // silently changes the SPKI and the next one bricks every install.
+            val violations = validate(
+                pin(primarySpki, PinRole.PRIMARY, expiresInDays = 365, tier = PinTier.LEAF),
+                pin(
+                    backupSpki,
+                    PinRole.BACKUP,
+                    keyHeldOffline = true,
+                    expiresInDays = 730,
+                    tier = PinTier.LEAF,
+                ),
+            )
+            assertTrue(violations.any { it is PinViolation.NoNonLeafPin }, "got $violations")
+        }
+
+        @Test
+        fun `one intermediate pin satisfies the tier rule`() {
+            assertTrue(validate(*healthy()).none { it is PinViolation.NoNonLeafPin })
+        }
+
+        @Test
+        fun `a root pin also satisfies the tier rule`() {
+            val violations = validate(
+                pin(primarySpki, PinRole.PRIMARY, expiresInDays = 365, tier = PinTier.LEAF),
+                pin(
+                    backupSpki,
+                    PinRole.BACKUP,
+                    keyHeldOffline = true,
+                    expiresInDays = 730,
+                    tier = PinTier.ROOT,
+                ),
+            )
+            assertTrue(violations.none { it is PinViolation.NoNonLeafPin }, "got $violations")
+        }
+
+        @Test
+        fun `an expired intermediate does not satisfy the tier rule`() {
+            // It protects nothing once it is dead.
+            val violations = validate(
+                pin(primarySpki, PinRole.PRIMARY, expiresInDays = 365, tier = PinTier.LEAF),
+                pin(
+                    backupSpki,
+                    PinRole.BACKUP,
+                    keyHeldOffline = true,
+                    expiresInDays = 730,
+                    tier = PinTier.LEAF,
+                ),
+                pin(thirdSpki, PinRole.BACKUP, expiresInDays = -1, tier = PinTier.INTERMEDIATE),
+            )
+            assertTrue(violations.any { it is PinViolation.NoNonLeafPin }, "got $violations")
         }
     }
 }

@@ -45,7 +45,7 @@ class RotationPlannerTest {
                 version(109, 0.40, setOf(current)),
             )
             val unsafe = assertIs<RotationDecision.Unsafe>(decision, "got $decision")
-            assertEquals(listOf(109), unsafe.brickedVersions.map { it.versionCode })
+            assertEquals(listOf(109), unsafe.risk.brickedVersions.map { it.versionCode })
         }
 
         @Test
@@ -56,7 +56,7 @@ class RotationPlannerTest {
                 version(108, 0.20, setOf(current)),
             )
             val unsafe = assertIs<RotationDecision.Unsafe>(decision)
-            assertEquals(0.50, unsafe.brickedShare, 1e-9)
+            assertEquals(0.50, unsafe.risk.measuredBrickedShare, 1e-9)
         }
 
         @Test
@@ -113,8 +113,9 @@ class RotationPlannerTest {
                 version(110, 0.9995, setOf(current, incoming)),
                 version(90, 0.0005, setOf(current)),
             )
-            assertIs<RotationDecision.Safe>(decision)
-            // The Safe arm has nowhere to put it. That is the point — see SESSION-04.md.
+            val safe = assertIs<RotationDecision.Safe>(decision)
+            assertEquals(0.0005, safe.risk.measuredBrickedShare, 1e-9)
+            assertEquals(listOf(90), safe.risk.brickedVersions.map { it.versionCode })
         }
     }
 
@@ -137,7 +138,84 @@ class RotationPlannerTest {
                 version(100, 0.10),
             )
             val unsafe = assertIs<RotationDecision.Unsafe>(decision, "got $decision")
-            assertTrue(unsafe.brickedVersions.any { it.versionCode == 100 })
+            assertTrue(unsafe.risk.brickedVersions.any { it.versionCode == 100 })
+        }
+    }
+
+    // ------------------------------------------------ regressions from the review
+
+    @Nested
+    inner class RegressionsFromReview {
+
+        @Test
+        fun `an incomplete fleet is refused even above the coverage floor`() {
+            // 0.99 coverage leaves a 1% blind spot -- ten times the entire tolerance. A
+            // threshold that admits a gap larger than the thing it guards has not made
+            // anything safe, so the remainder counts against the budget.
+            val decision = plan(version(110, 0.99, setOf(current, incoming)))
+            val unsafe = assertIs<RotationDecision.Unsafe>(decision, "got $decision")
+            assertEquals(0.0, unsafe.risk.measuredBrickedShare, 1e-9)
+            assertEquals(0.01, unsafe.risk.unmeasuredShare, 1e-9)
+        }
+
+        @Test
+        fun `measured and unmeasured risk stay separately reported`() {
+            // Folding them into one number hides which half the caller can act on.
+            // Coverage is 0.99 — just inside the floor — so this exercises the real
+            // bricked-share path rather than the incomplete-data refusal.
+            val decision = plan(
+                version(110, 0.98, setOf(current, incoming)),
+                version(100, 0.01, setOf(current)),
+            )
+            val unsafe = assertIs<RotationDecision.Unsafe>(decision)
+            assertEquals(0.01, unsafe.risk.measuredBrickedShare, 1e-6)
+            assertEquals(0.01, unsafe.risk.unmeasuredShare, 1e-6)
+            assertEquals(0.02, unsafe.risk.worstCaseShare, 1e-6)
+        }
+
+        @Test
+        fun `a badly under-covered fleet is refused for incomplete data not for casualties`() {
+            val decision = plan(version(110, 0.60, setOf(current, incoming)))
+            val unsafe = assertIs<RotationDecision.Unsafe>(decision)
+            assertTrue(
+                unsafe.reason.contains("incomplete"),
+                "the caller must be able to tell bad data from real casualties; got '${unsafe.reason}'",
+            )
+        }
+
+        @Test
+        fun `a fleet summing over one hundred percent is refused as corrupt`() {
+            // Double-counted version rows. The arithmetic errs safe, but a number derived
+            // from fiction is not evidence.
+            val decision = plan(
+                version(110, 0.80, setOf(current, incoming)),
+                version(109, 0.80, setOf(current, incoming)),
+            )
+            val unsafe = assertIs<RotationDecision.Unsafe>(decision, "got $decision")
+            assertTrue(
+                unsafe.reason.contains("double counted"),
+                "got '${unsafe.reason}'",
+            )
+        }
+
+        @Test
+        fun `a fully covered clean fleet reports zero unmeasured risk`() {
+            val decision = plan(
+                version(110, 0.70, setOf(current, incoming)),
+                version(109, 0.30, setOf(current, incoming)),
+            )
+            val safe = assertIs<RotationDecision.Safe>(decision)
+            assertEquals(0.0, safe.risk.worstCaseShare, 1e-9)
+        }
+
+        @Test
+        fun `every decision arm carries its risk through the interface`() {
+            // Reading casualties must not require knowing which arm you got.
+            val decisions: List<RotationDecision> = listOf(
+                plan(version(110, 1.0, setOf(current, incoming))),
+                plan(version(110, 1.0, setOf(current))),
+            )
+            decisions.forEach { assertTrue(it.risk.worstCaseShare >= 0.0 && it.reason.isNotBlank()) }
         }
     }
 }
