@@ -22,9 +22,8 @@ object IdempotencyKeyPolicy {
     const val SAFETY_MARGIN_MS: Long = 60 * 60 * 1000
 
     /** Stable for the lifetime of one logical payment. */
-    fun keyFor(paymentId: PaymentId): IdempotencyKey {
-        TODO("Session 2: implement me")
-    }
+    fun keyFor(paymentId: PaymentId): IdempotencyKey =
+        IdempotencyKey("idem-${paymentId.value}")
 
     /**
      * Is a replay still guaranteed to be deduplicated by the server?
@@ -33,6 +32,12 @@ object IdempotencyKeyPolicy {
      * reconcile instead. Must fail closed on a backwards clock.
      */
     fun isReplaySafe(firstAttemptAtMs: Long, nowMs: Long): Boolean {
-        TODO("Session 2: implement me")
+        val age = nowMs - firstAttemptAtMs
+        // Backwards clock (NTP correction, manual date change, bad RTC): the age is
+        // uncomputable, so we cannot claim the key is still deduping. Fail closed.
+        if (age < 0) return false
+        // Stop a full safety margin before the true server expiry, because the handset
+        // and PSP clocks disagree and being wrong at the boundary is a duplicate charge.
+        return age < SERVER_KEY_RETENTION_MS - SAFETY_MARGIN_MS
     }
 }
