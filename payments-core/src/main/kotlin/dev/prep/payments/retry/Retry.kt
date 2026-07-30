@@ -3,16 +3,6 @@ package dev.prep.payments.retry
 import dev.prep.payments.FailureReason
 
 /**
- * The value sent as `Idempotency-Key`. Stable across every retry of one logical payment,
- * and *different* for a genuinely new payment attempt by the same user.
- *
- * Too narrow a key double-charges. Too wide a key silently swallows a legitimate second
- * payment. Most implementations only defend the first.
- */
-@JvmInline
-value class IdempotencyKey(val value: String)
-
-/**
  * Why a call did not return an authoritative answer.
  *
  * [mayHaveLanded] is the single most important bit in this entire file. The client cannot
@@ -71,13 +61,30 @@ sealed interface CallOutcome {
 data class RetryContext(
     /** 0-based index of the attempt that just finished. */
     val attempt: Int,
-    val firstAttemptAtMs: Long,
-    val nowMs: Long,
+
+    /**
+     * Time spent on this payment so far, measured with a **monotonic** clock.
+     *
+     * Deliberately a duration rather than a pair of wall-clock instants: a difference of
+     * two wall-clock readings is not a duration, because the clock can move between them.
+     */
+    val elapsedMs: Long,
+
     /**
      * Does this endpoint actually honour our idempotency key? A `POST /payments` does.
      * A legacy endpoint that ignores the header does not, and that changes everything.
      */
     val requestIsIdempotent: Boolean,
+
+    /**
+     * Is our key still inside the server's dedup window? Computed by the caller via
+     * [IdempotencyKeyPolicy.isReplaySafe].
+     *
+     * Supplied rather than derived because retention is a per-PSP parameter and this
+     * class has no business knowing the mechanics — the same reason every other tunable
+     * here is a constructor argument. No default: an unconsidered `true` fails open.
+     */
+    val replayIsStillDeduplicated: Boolean,
 )
 
 sealed interface RetryDecision {

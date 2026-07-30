@@ -13,8 +13,6 @@ import kotlin.test.assertTrue
  */
 class RetryPolicyTest {
 
-    private val now = 1_785_000_000_000L
-
     /** Identity jitter so delays are exact. Production uses full jitter. */
     private val policy = RetryPolicy(jitter = { it })
 
@@ -22,11 +20,12 @@ class RetryPolicyTest {
         attempt: Int = 0,
         elapsedMs: Long = 0,
         idempotent: Boolean = true,
+        replaySafe: Boolean = true,
     ) = RetryContext(
         attempt = attempt,
-        firstAttemptAtMs = now,
-        nowMs = now + elapsedMs,
+        elapsedMs = elapsedMs,
         requestIsIdempotent = idempotent,
+        replayIsStillDeduplicated = replaySafe,
     )
 
     // ------------------------------------------------- the double-charge boundary
@@ -94,19 +93,17 @@ class RetryPolicyTest {
             // brand-new charge even though we are "using idempotency".
             val d = policy.decide(
                 CallOutcome.Failed(RetryCause.READ_TIMEOUT),
-                ctx(elapsedMs = IdempotencyKeyPolicy.SERVER_KEY_RETENTION_MS + 1),
+                ctx(replaySafe = false),
             )
             assertIs<RetryDecision.StopAndReconcile>(d, "got $d")
         }
 
         @Test
-        fun `the window does not block causes that never landed`() {
-            // Nothing to dedupe, so key expiry is irrelevant. Only the elapsed budget
-            // should stop us here.
-            val fresh = RetryPolicy(jitter = { it }, maxElapsedMs = Long.MAX_VALUE)
-            val d = fresh.decide(
+        fun `an expired key does not block causes that never landed`() {
+            // Nothing to dedupe, so key expiry is irrelevant.
+            val d = policy.decide(
                 CallOutcome.Failed(RetryCause.DNS_FAILURE),
-                ctx(elapsedMs = IdempotencyKeyPolicy.SERVER_KEY_RETENTION_MS + 1),
+                ctx(replaySafe = false),
             )
             assertIs<RetryDecision.Retry>(d, "got $d")
         }
@@ -151,14 +148,22 @@ class RetryPolicyTest {
         fun `no network failure ever produces a Terminal decision`() {
             RetryCause.entries.forEach { cause ->
                 listOf(true, false).forEach { idempotent ->
-                    val d = policy.decide(
-                        CallOutcome.Failed(cause, retryAfterMs = null),
-                        ctx(attempt = 99, elapsedMs = 999_999, idempotent = idempotent),
-                    )
-                    assertTrue(
-                        d !is RetryDecision.Terminal,
-                        "$cause (idempotent=$idempotent) must never terminally fail a payment; got $d",
-                    )
+                    listOf(true, false).forEach { replaySafe ->
+                        val d = policy.decide(
+                            CallOutcome.Failed(cause),
+                            ctx(
+                                attempt = 99,
+                                elapsedMs = 999_999,
+                                idempotent = idempotent,
+                                replaySafe = replaySafe,
+                            ),
+                        )
+                        assertTrue(
+                            d !is RetryDecision.Terminal,
+                            "$cause (idempotent=$idempotent, replaySafe=$replaySafe) must never " +
+                                "terminally fail a payment; got $d",
+                        )
+                    }
                 }
             }
         }
@@ -226,17 +231,6 @@ class RetryPolicyTest {
         }
 
         @Test
-        fun `a server Retry-After overrides the computed backoff outright`() {
-            // 429/503 carry an instruction, not a suggestion. Honouring it is what keeps
-            // you off the PSP's block list during an incident.
-            val d = policy.decide(
-                CallOutcome.Failed(RetryCause.RATE_LIMITED, retryAfterMs = 12_000),
-                ctx(attempt = 0),
-            )
-            assertEquals(12_000L, assertIs<RetryDecision.Retry>(d).delayMs)
-        }
-
-        @Test
         fun `jitter is applied to the computed delay`() {
             val jittered = RetryPolicy(jitter = { it / 2 })
             val d = jittered.decide(CallOutcome.Failed(RetryCause.CONNECT_TIMEOUT), ctx(attempt = 1))
@@ -251,6 +245,88 @@ class RetryPolicyTest {
                 ctx(attempt = 0),
             )
             assertIs<RetryDecision.Retry>(d, "got $d")
+        }
+    }
+
+    // ------------------------------------------------ regressions from the review
+
+    @Nested
+    inner class RegressionsFromReview {
+
+        @Test
+        fun `a server Retry-After is honoured as a floor`() {
+            val d = policy.decide(
+                CallOutcome.Failed(RetryCause.RATE_LIMITED, retryAfterMs = 12_000),
+                ctx(attempt = 0),
+            )
+            assertTrue(
+                assertIs<RetryDecision.Retry>(d).delayMs >= 12_000,
+                "Retry-After means 'not before', so we must never return early; got $d",
+            )
+        }
+
+        @Test
+        fun `a server Retry-After is jittered so a synchronised fleet does not stampede`() {
+            // 429 and 503 are exactly when every client is handed the SAME number. An
+            // un-jittered sleep re-synchronises a million handsets onto one instant and
+            // takes the PSP down a second time.
+            val d = policy.decide(
+                CallOutcome.Failed(RetryCause.RATE_LIMITED, retryAfterMs = 12_000),
+                ctx(attempt = 0),
+            )
+            assertEquals(
+                12_000 + policy.retryAfterJitterSpreadMs,
+                assertIs<RetryDecision.Retry>(d).delayMs,
+                "identity jitter must add the full spread on top of the floor",
+            )
+        }
+
+        @Test
+        fun `an absurd Retry-After becomes reconciliation rather than a day-long sleep`() {
+            // A PSP bug or a misconfigured edge sends Retry-After: 86400.
+            val d = policy.decide(
+                CallOutcome.Failed(RetryCause.BAD_GATEWAY, retryAfterMs = 86_400_000),
+                ctx(attempt = 0),
+            )
+            assertIs<RetryDecision.StopAndReconcile>(
+                d,
+                "a server instruction must not silently override our own budget; got $d",
+            )
+        }
+
+        @Test
+        fun `a retry whose delay would blow the budget stops before sleeping`() {
+            // Retrospective budget checks ("have I already overrun?") always overshoot by
+            // one delay plus one call duration. The user sees a spinner that outlives its
+            // own timeout. Check predictively instead.
+            val remaining = policy.expectedAttemptDurationMs + 100
+            val d = policy.decide(
+                CallOutcome.Failed(RetryCause.CONNECT_TIMEOUT),
+                ctx(attempt = 3, elapsedMs = policy.maxElapsedMs - remaining),
+            )
+            assertIs<RetryDecision.StopAndReconcile>(
+                d,
+                "a 4000ms delay plus a 5000ms attempt cannot fit in ${remaining}ms; got $d",
+            )
+        }
+
+        @Test
+        fun `a retry that fits inside the remaining budget still proceeds`() {
+            val comfortable = policy.expectedAttemptDurationMs + 4_000 + 1
+            val d = policy.decide(
+                CallOutcome.Failed(RetryCause.CONNECT_TIMEOUT),
+                ctx(attempt = 3, elapsedMs = policy.maxElapsedMs - comfortable),
+            )
+            assertIs<RetryDecision.Retry>(d, "got $d")
+        }
+
+        @Test
+        fun `retention policy is injected rather than reached for globally`() {
+            // Onboarding a second PSP with a 1-hour window must not require editing a
+            // const. The same decision flips purely on the context flag.
+            val outcome = CallOutcome.Failed(RetryCause.READ_TIMEOUT)
+            assertIs<RetryDecision.Retry>(policy.decide(outcome, ctx(replaySafe = true)))
+            assertIs<RetryDecision.StopAndReconcile>(policy.decide(outcome, ctx(replaySafe = false)))
         }
     }
 }
