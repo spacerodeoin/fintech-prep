@@ -29,6 +29,55 @@ object PinSetPolicy {
     const val MIN_ROTATION_WINDOW_MS: Long = 30L * 24 * 60 * 60 * 1000
 
     fun validate(pinSet: PinSet, nowMs: Long): List<PinViolation> {
-        TODO("Session 4: implement me")
+        val pins = pinSet.pins
+
+        // Pinning nothing is not pinning. One clear message; the rest is moot.
+        if (pins.isEmpty()) return listOf(PinViolation.EmptyPinSet)
+
+        val violations = mutableListOf<PinViolation>()
+
+        // Something must actually be serving the pinned key.
+        if (pins.none { it.role == PinRole.PRIMARY }) {
+            violations += PinViolation.NoPrimaryPin
+        }
+
+        // Fewer than two DISTINCT keys means no recovery path when the one key must change.
+        val distinctSpkis = pins.map { it.spki }.distinct()
+        if (distinctSpkis.size < MIN_DISTINCT_PINS) {
+            violations += PinViolation.NoBackupPin
+        }
+
+        // The same key listed twice is redundancy on paper, one key in reality.
+        pins.groupBy { it.spki }
+            .filter { (_, group) -> group.size > 1 }
+            .forEach { (spki, _) -> violations += PinViolation.DuplicateSpki(spki) }
+
+        // At least one BACKUP must be held offline. A PRIMARY is serving by definition, so
+        // an "offline primary" is a bookkeeping error and must not satisfy the rule.
+        if (pins.none { it.role == PinRole.BACKUP && it.keyHeldOffline }) {
+            violations += PinViolation.NoOfflineBackupKey
+        }
+
+        // Expiry: already-expired and expiring-soon are mutually exclusive — one fact,
+        // one violation, so a release check isn't fed noise.
+        pins.forEach { pin ->
+            val remainingMs = pin.notAfterMs - nowMs
+            when {
+                remainingMs <= 0 -> violations += PinViolation.ExpiredPin(pin)
+                remainingMs <= EXPIRY_WARNING_MS ->
+                    violations += PinViolation.PinExpiringSoon(pin, remainingMs)
+            }
+        }
+
+        // Staggered expiry is the whole reason for holding more than one key. Only
+        // meaningful once there are two distinct keys to stagger.
+        if (distinctSpkis.size >= MIN_DISTINCT_PINS) {
+            val spreadMs = pins.maxOf { it.notAfterMs } - pins.minOf { it.notAfterMs }
+            if (spreadMs < MIN_ROTATION_WINDOW_MS) {
+                violations += PinViolation.NoRotationWindow(spreadMs)
+            }
+        }
+
+        return violations
     }
 }

@@ -31,6 +31,29 @@ object RotationPlanner {
     const val MAX_TOLERATED_BRICK_SHARE = 0.001
 
     fun plan(targetSpki: Spki, fleet: Fleet): RotationDecision {
-        TODO("Session 4: implement me")
+        // Fail closed: no adoption data is not the same as no risk.
+        if (fleet.versions.isEmpty()) {
+            return RotationDecision.Unsafe(brickedVersions = emptyList(), brickedShare = 0.0)
+        }
+
+        // A version is bricked unless it ALREADY pins the incoming key. The question is
+        // whether the target is trusted, not whether the current key still is — a release
+        // that already dropped the old pin is fine.
+        val bricked = fleet.versions.filter { targetSpki !in it.pinnedSpkis }
+        val brickedShare = bricked.sumOf { it.installShare }
+
+        return if (brickedShare <= MAX_TOLERATED_BRICK_SHARE) {
+            RotationDecision.Safe(
+                reason = if (bricked.isEmpty()) {
+                    "every live version already pins the target key"
+                } else {
+                    "bricked share $brickedShare within tolerance $MAX_TOLERATED_BRICK_SHARE"
+                },
+                brickedVersions = bricked,
+                brickedShare = brickedShare,
+            )
+        } else {
+            RotationDecision.Unsafe(brickedVersions = bricked, brickedShare = brickedShare)
+        }
     }
 }

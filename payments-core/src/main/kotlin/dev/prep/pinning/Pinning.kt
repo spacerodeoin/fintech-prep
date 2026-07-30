@@ -96,7 +96,19 @@ data class Fleet(val versions: List<DeployedVersion>)
 
 sealed interface RotationDecision {
 
-    data class Safe(val reason: String) : RotationDecision
+    /**
+     * Safe to rotate — but "safe" can still mean "breaks a tolerated tail." A rotation
+     * that brick 0.0005 of a 40M-install fleet is twenty thousand people who cannot pay,
+     * and the naive `Safe(reason)` throws that number on the floor: the caller flips the
+     * server key, sees a green light, and never learns who it stranded. That silent tail
+     * is the single most common pinning mistake in production. So Safe carries the same
+     * casualty figures Unsafe does — they are just under the tolerance, not absent.
+     */
+    data class Safe(
+        val reason: String,
+        val brickedVersions: List<DeployedVersion> = emptyList(),
+        val brickedShare: Double = 0.0,
+    ) : RotationDecision
 
     /**
      * Rotating now hard-fails TLS for these versions. Not a degraded experience — every

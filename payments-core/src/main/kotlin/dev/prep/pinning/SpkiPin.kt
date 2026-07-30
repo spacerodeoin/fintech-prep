@@ -1,6 +1,8 @@
 package dev.prep.pinning
 
+import java.security.MessageDigest
 import java.security.PublicKey
+import java.util.Base64
 
 /**
  * Computes the pin value for a public key.
@@ -24,6 +26,9 @@ object SpkiPin {
     const val PREFIX = "sha256/"
 
     fun of(publicKey: PublicKey): Spki {
-        TODO("Session 4: implement me")
+        // getEncoded() on an X.509 key is already the DER SubjectPublicKeyInfo — hash
+        // exactly those bytes, not the certificate and not the raw curve point.
+        val digest = MessageDigest.getInstance("SHA-256").digest(publicKey.encoded)
+        return Spki(PREFIX + Base64.getEncoder().encodeToString(digest))
     }
 }
