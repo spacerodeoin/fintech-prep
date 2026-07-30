@@ -55,4 +55,17 @@ data class OutboxEntry(
      * has no way to learn whether the original attempt reached the PSP.
      */
     val leaseExpiresAtMs: Long? = null,
+
+    /**
+     * Earliest wall-clock time this entry may be dispatched. This is where Session 2's
+     * backoff actually lands: a failed attempt computes `Retry(delayMs)`, and the executor
+     * persists `nowMs + delayMs` here so the row genuinely waits instead of being
+     * re-sent on the next scheduler tick. Default 0 means "eligible immediately" — a
+     * freshly enqueued entry has no reason to wait.
+     *
+     * Without this field the scheduler cannot express backoff at all, so it hammers the
+     * PSP as fast as it can loop, which is exactly the stampede the jitter was meant to
+     * prevent.
+     */
+    val notBeforeMs: Long = 0,
 )

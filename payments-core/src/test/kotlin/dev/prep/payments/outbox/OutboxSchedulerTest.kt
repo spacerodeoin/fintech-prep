@@ -27,6 +27,7 @@ class OutboxSchedulerTest {
         status: OutboxStatus = OutboxStatus.PENDING,
         enqueuedAtMs: Long = now,
         leaseExpiresAtMs: Long? = null,
+        notBeforeMs: Long = 0,
         effect: Effect = Effect.CallPspAuthorize(payment, Money(100_00)),
     ) = OutboxEntry(
         id = OutboxId("ob_${idCounter++}"),
@@ -37,10 +38,15 @@ class OutboxSchedulerTest {
         attempt = 0,
         enqueuedAtMs = enqueuedAtMs,
         leaseExpiresAtMs = leaseExpiresAtMs,
+        notBeforeMs = notBeforeMs,
     )
 
-    private fun select(entries: List<OutboxEntry>, maxConcurrent: Int = 8) =
-        OutboxScheduler.selectDispatchable(entries, nowMs = now, maxConcurrent = maxConcurrent)
+    private fun tick(entries: List<OutboxEntry>, freeSlots: Int = 8) =
+        OutboxScheduler.selectDispatchable(entries, nowMs = now, freeSlots = freeSlots)
+
+    /** The entries granted this tick, unwrapped from their lease claims. */
+    private fun select(entries: List<OutboxEntry>, freeSlots: Int = 8) =
+        tick(entries, freeSlots).claims.map { it.entry }
 
     // --------------------------------------------- per-payment serialisation
 
@@ -183,7 +189,7 @@ class OutboxSchedulerTest {
         fun `respects the global concurrency cap`() {
             val selected = select(
                 listOf(entry(payA, 1), entry(payB, 1), entry(payC, 1)),
-                maxConcurrent = 2,
+                freeSlots = 2,
             )
             assertEquals(2, selected.size)
         }
@@ -197,7 +203,7 @@ class OutboxSchedulerTest {
                     entry(payB, 1, enqueuedAtMs = now - 9_000),
                     entry(payC, 1, enqueuedAtMs = now - 5_000),
                 ),
-                maxConcurrent = 1,
+                freeSlots = 1,
             )
             assertEquals(payB, selected.single().paymentId)
         }
@@ -206,15 +212,15 @@ class OutboxSchedulerTest {
         fun `selection is deterministic when timestamps tie`() {
             val entries = listOf(entry(payC, 1), entry(payA, 1), entry(payB, 1))
             assertEquals(
-                select(entries, maxConcurrent = 2).map { it.id },
-                select(entries.reversed(), maxConcurrent = 2).map { it.id },
+                select(entries, freeSlots = 2).map { it.id },
+                select(entries.reversed(), freeSlots = 2).map { it.id },
                 "a tie must not depend on input order, or replay diverges",
             )
         }
 
         @Test
         fun `a zero cap dispatches nothing`() {
-            assertTrue(select(listOf(entry(payA, 1)), maxConcurrent = 0).isEmpty())
+            assertTrue(select(listOf(entry(payA, 1)), freeSlots = 0).isEmpty())
         }
 
         @Test
@@ -230,9 +236,149 @@ class OutboxSchedulerTest {
                     entry(payB, 1),
                     entry(payC, 1),
                 ),
-                maxConcurrent = 2,
+                freeSlots = 2,
             )
             assertEquals(setOf(payB, payC), selected.map { it.paymentId }.toSet())
+        }
+    }
+
+    // ------------------------------------------------ backoff and wake-up timing
+
+    @Nested
+    inner class BackoffAndWakeUp {
+
+        @Test
+        fun `an entry inside its backoff window is not dispatched`() {
+            // Session 2 computed Retry(4000). If the scheduler ignores notBeforeMs, all
+            // of that jittered backoff is discarded and we hammer the PSP on every tick.
+            val t = tick(listOf(entry(payA, 1, notBeforeMs = now + 4_000)))
+            assertTrue(t.claims.isEmpty(), "got ${t.claims}")
+        }
+
+        @Test
+        fun `an entry eligible exactly now is dispatched`() {
+            val t = tick(listOf(entry(payA, 1, notBeforeMs = now)))
+            assertEquals(1, t.claims.size, "the boundary must dispatch, not stall")
+        }
+
+        @Test
+        fun `a backed-off head parks its whole payment`() {
+            // A later seq must never leapfrog a waiting earlier one, or the PSP sees
+            // effects out of order.
+            val t = tick(listOf(entry(payA, 1, notBeforeMs = now + 4_000), entry(payA, 2)))
+            assertTrue(t.claims.isEmpty(), "seq 2 must not jump the queue; got ${t.claims}")
+        }
+
+        @Test
+        fun `the next eligible time is the earliest backoff expiry`() {
+            // Without this the caller cannot schedule a wake-up: an empty result is
+            // indistinguishable from "nothing will ever be ready", so it either polls hot
+            // and burns battery or sleeps on a guess and overshoots the backoff.
+            val t = tick(
+                listOf(
+                    entry(payA, 1, notBeforeMs = now + 9_000),
+                    entry(payB, 1, notBeforeMs = now + 2_000),
+                    entry(payC, 1, notBeforeMs = now + 5_000),
+                ),
+            )
+            assertTrue(t.claims.isEmpty())
+            assertEquals(now + 2_000, t.nextEligibleAtMs)
+        }
+
+        @Test
+        fun `a live lease reports its expiry as the next eligible time`() {
+            // That is when the row becomes reclaimable if its worker never comes back.
+            val t = tick(listOf(entry(payA, 1, OutboxStatus.LEASED, leaseExpiresAtMs = now + 30_000)))
+            assertEquals(now + 30_000, t.nextEligibleAtMs)
+        }
+
+        @Test
+        fun `work that did not fit reports now so the caller comes straight back`() {
+            val t = tick(listOf(entry(payA, 1), entry(payB, 1), entry(payC, 1)), freeSlots = 1)
+            assertEquals(1, t.claims.size)
+            assertEquals(now, t.nextEligibleAtMs, "a freed slot should be used immediately")
+        }
+
+        @Test
+        fun `a drained outbox has no next eligible time`() {
+            val t = tick(listOf(entry(payA, 1, OutboxStatus.DONE)))
+            assertEquals(null, t.nextEligibleAtMs, "nothing a timer can fix")
+        }
+
+        @Test
+        fun `a quarantined payment has no next eligible time`() {
+            // It needs an operator, not a wake-up. Reporting a timestamp here would spin
+            // the caller forever on a row that will never become runnable.
+            val t = tick(listOf(entry(payA, 1, OutboxStatus.QUARANTINED)))
+            assertEquals(null, t.nextEligibleAtMs)
+        }
+
+        @Test
+        fun `a lease with no expiry has no next eligible time`() {
+            val t = tick(listOf(entry(payA, 1, OutboxStatus.LEASED, leaseExpiresAtMs = null)))
+            assertEquals(null, t.nextEligibleAtMs, "ambiguous rows await an operator, not a timer")
+        }
+    }
+
+    // ------------------------------------------------------------ lease claims
+
+    @Nested
+    inner class LeaseClaims {
+
+        @Test
+        fun `every claim carries the lease the caller must persist`() {
+            // Lease duration is scheduler policy. Left to the caller, a value shorter than
+            // the effect's own network budget lets a slow-but-alive worker be reclaimed --
+            // a duplicate dispatch that a correct compare-and-set happily permits.
+            val claim = tick(listOf(entry(payA, 1))).claims.single()
+            assertEquals(now + OutboxScheduler.LEASE_DURATION_MS, claim.leaseExpiresAtMs)
+        }
+
+        @Test
+        fun `the lease duration is overridable per call site`() {
+            val t = OutboxScheduler.selectDispatchable(
+                listOf(entry(payA, 1)),
+                nowMs = now,
+                freeSlots = 1,
+                leaseDurationMs = 5_000,
+            )
+            assertEquals(now + 5_000, t.claims.single().leaseExpiresAtMs)
+        }
+    }
+
+    // ------------------------------------------------ regressions from the review
+
+    @Nested
+    inner class RegressionsFromReview {
+
+        @Test
+        fun `fairness follows eligibility not the original enqueue time`() {
+            // payA has failed repeatedly and is only now leaving backoff. Sorting on
+            // enqueuedAtMs alone would hand it the slot every tick on the strength of an
+            // old timestamp -- it fails, backs off, takes the slot again, and payB never
+            // runs. Order by when each became runnable instead.
+            val t = tick(
+                listOf(
+                    entry(payA, 1, enqueuedAtMs = now - 60_000, notBeforeMs = now),
+                    entry(payB, 1, enqueuedAtMs = now - 10_000),
+                ),
+                freeSlots = 1,
+            )
+            assertEquals(payB, t.claims.single().entry.paymentId, "the retrier must not starve payB")
+        }
+
+        @Test
+        fun `a fresh entry still beats a later-enqueued one`() {
+            // Sanity: the eligibility rule must not break plain FIFO for work that has
+            // never been retried.
+            val t = tick(
+                listOf(
+                    entry(payA, 1, enqueuedAtMs = now - 60_000),
+                    entry(payB, 1, enqueuedAtMs = now - 10_000),
+                ),
+                freeSlots = 1,
+            )
+            assertEquals(payA, t.claims.single().entry.paymentId)
         }
     }
 }

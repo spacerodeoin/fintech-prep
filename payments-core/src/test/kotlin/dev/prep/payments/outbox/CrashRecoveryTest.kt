@@ -222,4 +222,75 @@ class CrashRecoveryTest {
             assertTrue(plan(emptyList(), emptyList()).isEmpty())
         }
     }
+
+    // ------------------------------------------------ regressions from the review
+
+    @Nested
+    inner class RegressionsFromReview {
+
+        @Test
+        fun `a quarantined payment escalates instead of looping or going silent`() {
+            // Reconciling it every cold start makes recovery and the scheduler argue
+            // forever. Saying nothing leaves stuck money with zero signal, because the
+            // alert raised at quarantine time dies with the process that raised it.
+            val actions = plan(
+                listOf(payment(payA, PaymentState.Pending(ref, sinceEpochMs = now))),
+                listOf(entry(payA, status = OutboxStatus.QUARANTINED)),
+            )
+            assertIs<RecoveryAction.EscalateQuarantined>(actions.single(), "got $actions")
+        }
+
+        @Test
+        fun `escalation reports how long the payment has been parked`() {
+            val parked = now - 3 * 24 * 60 * 60 * 1000L
+            val poison = entry(payA, status = OutboxStatus.QUARANTINED).copy(enqueuedAtMs = parked)
+            val actions = plan(
+                listOf(payment(payA, PaymentState.Pending(ref, sinceEpochMs = now))),
+                listOf(poison),
+            )
+            val escalation = assertIs<RecoveryAction.EscalateQuarantined>(actions.single())
+            assertEquals(parked, escalation.parkedSinceMs, "an operator needs to see the age")
+        }
+
+        @Test
+        fun `a quarantined payment is never reconciled`() {
+            val actions = plan(
+                listOf(payment(payA, PaymentState.Pending(ref, sinceEpochMs = now))),
+                listOf(
+                    entry(payA, seq = 1, status = OutboxStatus.QUARANTINED),
+                    entry(payA, seq = 2, status = OutboxStatus.PENDING),
+                ),
+            )
+            assertTrue(
+                actions.none { it is RecoveryAction.Reconcile },
+                "asking the PSP again changes nothing while the queue stays blocked; got $actions",
+            )
+        }
+
+        @Test
+        fun `completed rows the pipeline has moved past are reaped`() {
+            // Otherwise a long-lived payment accumulates DONE rows for the life of the
+            // install -- terminal payments were already reaped, non-terminal ones were not.
+            val actions = plan(
+                listOf(payment(payA, PaymentState.Authorized(ref))),
+                listOf(
+                    entry(payA, seq = 1, status = OutboxStatus.DONE),
+                    entry(payA, seq = 2, status = OutboxStatus.PENDING),
+                ),
+            )
+            assertIs<RecoveryAction.DropStaleEntry>(actions.single(), "got $actions")
+        }
+
+        @Test
+        fun `a completed row with no live successor is kept as evidence`() {
+            val actions = plan(
+                listOf(payment(payA, PaymentState.Pending(ref, sinceEpochMs = now))),
+                listOf(entry(payA, status = OutboxStatus.DONE)),
+            )
+            assertTrue(
+                actions.none { it is RecoveryAction.DropStaleEntry },
+                "it may be the only record of what happened; got $actions",
+            )
+        }
+    }
 }

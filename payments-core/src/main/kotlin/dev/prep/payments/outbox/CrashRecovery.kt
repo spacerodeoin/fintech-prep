@@ -26,6 +26,20 @@ sealed interface RecoveryAction {
 
     /** An abandoned draft that never left the device. Safe to forget. */
     data class Discard(val paymentId: PaymentId) : RecoveryAction
+
+    /**
+     * A poisoned payment that no timer will ever un-stick: the scheduler refuses to
+     * dispatch it and nothing else will move it.
+     *
+     * Emitted once per cold start rather than never, because the alert raised at
+     * quarantine time can be lost with the process that raised it, and cold start is the
+     * natural place to notice that money has been parked for three days. Deliberately not
+     * a [Reconcile] — asking the PSP again changes nothing while the queue stays blocked.
+     */
+    data class EscalateQuarantined(
+        val paymentId: PaymentId,
+        val parkedSinceMs: Long,
+    ) : RecoveryAction
 }
 
 /**
@@ -68,8 +82,10 @@ object CrashRecovery {
                         )
                     }
 
-                // Terminal: the payment is resolved. Stale effects are meaningless and
-                // dropped — except a terminal notification, which the user still needs.
+                // Terminal: the payment is resolved. Every remaining row is now dead
+                // weight and gets reaped — DONE, QUARANTINED, and stale PENDING/LEASED
+                // effects alike — with ONE exception: a terminal notification that has not
+                // yet fired, because the user still has to be told the outcome.
                 state.isTerminal ->
                     queued.forEach { e ->
                         if (isStaleForResolved(e)) {
@@ -77,16 +93,52 @@ object CrashRecovery {
                         }
                     }
 
-                // Non-terminal with no active work: the effect either ran and was reaped or
-                // never ran — indistinguishable from here, so ask the server. A DONE-only or
-                // empty outbox means we crashed between executing and applying the result.
-                else ->
-                    if (queued.none { it.status == OutboxStatus.PENDING || it.status == OutboxStatus.LEASED }) {
-                        actions += RecoveryAction.Reconcile(
+                // Non-terminal.
+                else -> {
+                    val hasActiveWork = queued.any {
+                        it.status == OutboxStatus.PENDING || it.status == OutboxStatus.LEASED
+                    }
+                    val quarantined = queued.filter { it.status == OutboxStatus.QUARANTINED }
+                    when {
+                        // A poison entry parks the payment: the scheduler already refuses
+                        // to dispatch it, so recovery must NOT reconcile it on every cold
+                        // start or the two components loop against each other forever.
+                        // Escalating instead keeps stuck money visible without the loop.
+                        quarantined.isNotEmpty() -> actions += RecoveryAction.EscalateQuarantined(
+                            payment.id,
+                            parkedSinceMs = quarantined.minOf { it.enqueuedAtMs },
+                        )
+
+                        // Active work exists: the scheduler owns it. Recovery must not
+                        // duplicate its job.
+                        hasActiveWork -> Unit
+
+                        // No active work: the effect either ran and was reaped or never
+                        // ran — indistinguishable from here, so ask the server. A DONE-only
+                        // or empty outbox means we crashed between executing and applying.
+                        else -> actions += RecoveryAction.Reconcile(
                             payment.id,
                             "non-terminal payment with no queued work; outcome unknown",
                         )
                     }
+
+                    // Reap completed rows the pipeline has already moved past. Without
+                    // this a long-lived payment accumulates DONE entries for the life of
+                    // the install. A DONE row with no live successor is kept: it may be
+                    // the only evidence of what happened.
+                    val highestLiveSeq = queued
+                        .filter { it.status != OutboxStatus.DONE }
+                        .maxOfOrNull { it.seq }
+                    if (highestLiveSeq != null) {
+                        queued.filter { it.status == OutboxStatus.DONE && it.seq < highestLiveSeq }
+                            .forEach {
+                                actions += RecoveryAction.DropStaleEntry(
+                                    it.id,
+                                    "completed and superseded by later work",
+                                )
+                            }
+                    }
+                }
             }
         }
 
@@ -102,7 +154,14 @@ object CrashRecovery {
         return actions
     }
 
-    private fun isStaleForResolved(e: OutboxEntry): Boolean =
-        (e.status == OutboxStatus.PENDING || e.status == OutboxStatus.LEASED) &&
-            e.effect !is Effect.NotifyTerminal
+    /**
+     * On a resolved payment, everything is stale and reapable except a terminal
+     * notification still waiting to be delivered — dropping that is how a successful
+     * payment silently never confirms to the user.
+     */
+    private fun isStaleForResolved(e: OutboxEntry): Boolean {
+        val isUndeliveredNotification = e.effect is Effect.NotifyTerminal &&
+            (e.status == OutboxStatus.PENDING || e.status == OutboxStatus.LEASED)
+        return !isUndeliveredNotification
+    }
 }
