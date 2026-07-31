@@ -34,11 +34,15 @@ class VerdictPolicyTest {
         timestampMs = 0,
     )
 
-    private fun context(amount: Money) = RequestContext(
+    private fun context(
+        amount: Money,
+        thresholds: RiskThresholds = RiskThresholds.DEFAULT,
+    ) = RequestContext(
         expectedPackageName = pkg,
         expectedNonceBase64 = nonce,
         amount = amount,
-        maxTokenAgeMs = 120_000,
+        requestMode = IntegrityRequestMode.CLASSIC,
+        thresholds = thresholds,
     )
 
     private fun evaluate(verdict: IntegrityVerdict, amount: Money) =
@@ -218,7 +222,7 @@ class VerdictPolicyTest {
         fun `the low value ceiling boundary is inclusive`() {
             val decision = evaluate(
                 verdict(deviceIntegrity = labels()),
-                VerdictPolicy.LOW_VALUE_CEILING,
+                RiskThresholds.DEFAULT.lowValueCeiling,
             )
             assertIs<IntegrityDecision.Challenge>(decision, "got $decision")
         }
@@ -257,6 +261,102 @@ class VerdictPolicyTest {
                 smallAmount,
             )
             assertTrue(decision !is IntegrityDecision.Block, "got $decision")
+        }
+    }
+
+    // ------------------------------------------------ regressions from the review
+
+    @Nested
+    inner class RegressionsFromReview {
+
+        @Test
+        fun `an emulator that also meets basic is not treated more leniently`() {
+            // {BASIC, VIRTUAL} is the ordinary Play-enabled emulator, not an exotic case.
+            // If basic were checked first, adding the weaker VIRTUAL label would buy a MORE
+            // permissive outcome -- an inversion that rewards emitting extra labels.
+            val virtualOnly = evaluate(
+                verdict(deviceIntegrity = labels(DeviceRecognitionLabel.MEETS_VIRTUAL_INTEGRITY)),
+                largeAmount,
+            )
+            val virtualPlusBasic = evaluate(
+                verdict(
+                    deviceIntegrity = labels(
+                        DeviceRecognitionLabel.MEETS_BASIC_INTEGRITY,
+                        DeviceRecognitionLabel.MEETS_VIRTUAL_INTEGRITY,
+                    ),
+                ),
+                largeAmount,
+            )
+            assertIs<IntegrityDecision.Block>(virtualOnly)
+            assertIs<IntegrityDecision.Block>(
+                virtualPlusBasic,
+                "an extra weak label must never soften the verdict; got $virtualPlusBasic",
+            )
+        }
+
+        @Test
+        fun `emulator and rooted device give distinguishable reasons`() {
+            // The fraud team reads these. An emulator at high value is usually a farm and
+            // wants an investigation; a rooted phone is usually one customer and wants a
+            // support macro. Same decision, different response.
+            val emulator = evaluate(
+                verdict(deviceIntegrity = labels(DeviceRecognitionLabel.MEETS_VIRTUAL_INTEGRITY)),
+                largeAmount,
+            ) as IntegrityDecision.Block
+            val rooted = evaluate(verdict(deviceIntegrity = labels()), largeAmount)
+                    as IntegrityDecision.Block
+            assertTrue(
+                emulator.reason != rooted.reason,
+                "both said '${emulator.reason}'",
+            )
+        }
+
+        @Test
+        fun `sideloaded plus unevaluable device compounds below the high value line`() {
+            // Two absences: no licensing evidence and no device evidence. That is an
+            // attacker's test rig -- and also a Huawei user, which is why it challenges
+            // rather than blocks.
+            val decision = evaluate(
+                verdict(
+                    deviceIntegrity = DeviceIntegrity.Unevaluated,
+                    licensing = LicensingVerdict.UNLICENSED,
+                ),
+                smallAmount,
+            )
+            assertIs<IntegrityDecision.Challenge>(decision, "got $decision")
+        }
+
+        @Test
+        fun `sideloaded on a device that passed basic does not compound`() {
+            // BASIC is positive evidence, weak but real -- Play looked and it passed
+            // something. Compounding on it would challenge every sideloaded install on a
+            // mid-range handset, which is routine traffic where sideloading is common.
+            val decision = evaluate(
+                verdict(
+                    deviceIntegrity = labels(DeviceRecognitionLabel.MEETS_BASIC_INTEGRITY),
+                    licensing = LicensingVerdict.UNLICENSED,
+                ),
+                smallAmount,
+            )
+            assertIs<IntegrityDecision.Allow>(decision, "got $decision")
+        }
+
+        @Test
+        fun `thresholds come from the request not from a global constant`() {
+            // Risk appetite is per-market and per-instrument. A stricter market refuses
+            // what the default would have allowed, with no code change.
+            val strict = RiskThresholds(
+                lowValueCeiling = Money(10_00),
+                highValueThreshold = Money(100_00),
+            )
+            val decision = VerdictPolicy.evaluate(
+                verdict(deviceIntegrity = labels()),
+                context(Money(50_00), thresholds = strict),
+            )
+            assertIs<IntegrityDecision.Block>(
+                decision,
+                "the default thresholds would have challenged this; got $decision",
+            )
         }
     }
 }

@@ -32,11 +32,15 @@ class TokenBindingTest {
         timestampMs = timestampMs,
     )
 
-    private fun context(maxTokenAgeMs: Long = 120_000) = RequestContext(
+    private fun context(
+        mode: IntegrityRequestMode = IntegrityRequestMode.CLASSIC,
+        maxTokenAgeOverrideMs: Long? = null,
+    ) = RequestContext(
         expectedPackageName = pkg,
         expectedNonceBase64 = nonce,
         amount = Money(100_00),
-        maxTokenAgeMs = maxTokenAgeMs,
+        requestMode = mode,
+        maxTokenAgeOverrideMs = maxTokenAgeOverrideMs,
     )
 
     private fun verify(
@@ -90,14 +94,14 @@ class TokenBindingTest {
         fun `a token older than the allowed age is rejected`() {
             val failures = verify(
                 verdict(timestampMs = now - 300_000),
-                context(maxTokenAgeMs = 120_000),
+                context(IntegrityRequestMode.CLASSIC),
             )
             val old = assertIs<BindingFailure.TokenTooOld>(
                 failures.first { it is BindingFailure.TokenTooOld },
                 "got $failures",
             )
             assertEquals(300_000, old.ageMs)
-            assertEquals(120_000, old.maxAgeMs)
+            assertEquals(TokenBinding.CLASSIC_MAX_TOKEN_AGE_MS, old.maxAgeMs)
         }
 
         @Test
@@ -105,8 +109,8 @@ class TokenBindingTest {
             // The boundary must not reject: a token minted at the limit is legitimate,
             // and rejecting it turns a tuning constant into random payment failures.
             val failures = verify(
-                verdict(timestampMs = now - 120_000),
-                context(maxTokenAgeMs = 120_000),
+                verdict(timestampMs = now - TokenBinding.CLASSIC_MAX_TOKEN_AGE_MS),
+                context(IntegrityRequestMode.CLASSIC),
             )
             assertTrue(failures.none { it is BindingFailure.TokenTooOld }, "got $failures")
         }
@@ -154,6 +158,68 @@ class TokenBindingTest {
                 ),
             )
             assertEquals(3, failures.size, "got $failures")
+        }
+    }
+
+    // ------------------------------------------------ regressions from the review
+
+    @Nested
+    inner class FreshnessDerivesFromRequestMode {
+
+        @Test
+        fun `a standard token is allowed to be minutes old`() {
+            // Standard tokens are warmed and cached by design. A bound tuned for Classic
+            // rejects perfectly valid ones, which reads to users as random payment
+            // failures and to you as an outage with no cause.
+            val failures = verify(
+                verdict(timestampMs = now - 5 * 60_000),
+                context(IntegrityRequestMode.STANDARD),
+            )
+            assertTrue(failures.isEmpty(), "got $failures")
+        }
+
+        @Test
+        fun `the same token age is refused on the classic path`() {
+            // One maxTokenAgeMs cannot be right for both modes. That is the whole point.
+            val failures = verify(
+                verdict(timestampMs = now - 5 * 60_000),
+                context(IntegrityRequestMode.CLASSIC),
+            )
+            assertTrue(failures.any { it is BindingFailure.TokenTooOld }, "got $failures")
+        }
+
+        @Test
+        fun `an override may tighten the mode bound`() {
+            // A transfer large enough to justify paying for a fresher token.
+            val failures = verify(
+                verdict(timestampMs = now - 5 * 60_000),
+                context(IntegrityRequestMode.STANDARD, maxTokenAgeOverrideMs = 30_000),
+            )
+            assertTrue(failures.any { it is BindingFailure.TokenTooOld }, "got $failures")
+        }
+
+        @Test
+        fun `an override can never widen the mode bound`() {
+            // The knob has no unsafe setting: asking for an hour on the Classic path still
+            // gets you the Classic minute.
+            assertEquals(
+                TokenBinding.CLASSIC_MAX_TOKEN_AGE_MS,
+                TokenBinding.maxTokenAgeMsFor(
+                    context(IntegrityRequestMode.CLASSIC, maxTokenAgeOverrideMs = 60 * 60_000),
+                ),
+            )
+        }
+
+        @Test
+        fun `each mode reports its own bound in the failure`() {
+            val failures = verify(
+                verdict(timestampMs = now - 30 * 60_000),
+                context(IntegrityRequestMode.STANDARD),
+            )
+            val old = assertIs<BindingFailure.TokenTooOld>(
+                failures.first { it is BindingFailure.TokenTooOld },
+            )
+            assertEquals(TokenBinding.STANDARD_MAX_TOKEN_AGE_MS, old.maxAgeMs)
         }
     }
 }
